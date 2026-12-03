@@ -12,13 +12,20 @@ public struct WorkflowRequest: @unchecked Sendable {
     /// Extra data forwarded to the ComfyUI execution environment, where partner nodes read `api_key_comfy_org` or `auth_token_comfy_org` to authenticate.
     public let extraData: [String: Any]?
 
+    /// The Comfy Cloud project this run acts in, overriding the client's default project. `nil`
+    /// or empty uses the client's ``ComfyCloudClient/init(credential:config:routerBaseURL:projectId:)``
+    /// value, and with neither set the run acts in the workspace's default project.
+    public let projectId: String?
+
     public init(
         workflowJSON: [String: Any],
         inputs: [WorkflowInput] = [],
-        extraData: [String: Any]? = nil
+        extraData: [String: Any]? = nil,
+        projectId: String? = nil
     ) {
         self.workflowJSON = workflowJSON
         self.inputs = inputs
         self.extraData = extraData
+        self.projectId = projectId
     }
 }

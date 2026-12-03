@@ -209,6 +209,42 @@ CLI) rather than sharing a hard-coded namespace; pass an explicit `init(service:
 isolation. Reach for `ComfyAuthKit` when you want defaults; depend on `ComfySwiftSDK` alone when you
 want full control.
 
+## Projects
+
+A Comfy Cloud workspace can hold several projects. A run acts in the workspace's default project
+unless you name another one, either for every run on a client or for a single run:
+
+```swift
+// Every run on this client acts in this project…
+let client = ComfyCloudClient(apiKey: "your-api-key", projectId: "p-…")
+
+// …unless the request names its own, which wins.
+let job = try await client.submit(
+    WorkflowRequest(workflowJSON: myWorkflowGraph, projectId: "p-other…")
+)
+```
+
+The SDK sends the project as the `X-Comfy-Project-ID` header on the run's submit and on the image
+uploads made for it. Status, cancel and output requests need no header, because a job is found in the
+project it was created in. With no project set, requests are exactly as before, and the Comfy Router
+surface (`client.models`) never receives the header.
+
+A project id must be printable ASCII with no spaces, at most 128 bytes; otherwise the SDK refuses it
+locally with `project_id_invalid` and sends no request. An empty `projectId` counts as unset, so a
+per-run `""` falls back to the client default rather than opting out of it. To run in the default
+project on a client that has one, name the default project by its own id.
+
+If Comfy Cloud refuses the project, `submit` throws `ComfyError.serverRejected(reason: .other(id))`
+with one of these identifiers, and does not retry:
+
+| `id` | Meaning |
+|---|---|
+| `project_not_found` | No such project in this workspace, or the caller cannot view it |
+| `project_access_denied` | The caller's role (in the project or the workspace) does not allow the run, or the token is bound to another project |
+| `projects_not_available` | Projects is not available for this workspace |
+| `project_frozen` | The project takes no changes |
+| `project_id_invalid` | The project id is malformed |
+
 ## Comfy Router — `client.models.run`
 
 A second, separate surface on the same client: [Comfy Router](https://api.comfy.org) runs a **partner model by its canonical `{provider}/{model}` ID** over one synchronous request. There is no graph, no queue, and no event stream — the request body is the model's own native JSON input, the response is its own native JSON output, and Comfy re-envelopes neither.

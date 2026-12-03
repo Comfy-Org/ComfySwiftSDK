@@ -6,6 +6,9 @@ internal actor Transport {
     private let baseURL: URL
     private let credential: ComfyCredential
     private let oauthConfig: OAuthClientConfig
+    private let projectId: String?
+
+    static let projectHeader = "X-Comfy-Project-ID"
 
     private var pendingRefreshTask: Task<OAuthTokenResponse, Error>?
 
@@ -15,12 +18,14 @@ internal actor Transport {
         session: URLSession,
         baseURL: URL,
         credential: ComfyCredential,
-        oauthConfig: OAuthClientConfig = .comfyIOS
+        oauthConfig: OAuthClientConfig = .comfyIOS,
+        projectId: String? = nil
     ) {
         self.session = session
         self.baseURL = baseURL
         self.credential = credential
         self.oauthConfig = oauthConfig
+        self.projectId = projectId
     }
 
     private func performRefresh(
@@ -143,6 +148,14 @@ internal actor Transport {
             throw Self.translate(error)
         }
 
+        // Checked before `checkStatus`, which would turn a 403 into `.authInvalid` and so into a
+        // pointless OAuth refresh and re-send.
+        if let http = response as? HTTPURLResponse,
+           request.value(forHTTPHeaderField: Self.projectHeader) != nil,
+           let reason = Self.projectRefusal(data, status: http.statusCode) {
+            throw ComfyError.serverRejected(reason: reason)
+        }
+
         if parseErrorBody,
            let http = response as? HTTPURLResponse,
            http.statusCode == 400 || http.statusCode == 422 {
@@ -171,15 +184,28 @@ internal actor Transport {
         return url
     }
 
-    internal func uploadImage(_ imageData: Data, mimeType: String) async throws -> String {
-        try await withAuthRetry { try await performUploadImage(imageData, mimeType: mimeType) }
+    internal func uploadImage(
+        _ imageData: Data,
+        mimeType: String,
+        projectId: String?
+    ) async throws -> String {
+        try await withAuthRetry {
+            try await performUploadImage(imageData, mimeType: mimeType, projectId: projectId)
+        }
     }
 
-    private func performUploadImage(_ imageData: Data, mimeType: String) async throws -> String {
+    private func performUploadImage(
+        _ imageData: Data,
+        mimeType: String,
+        projectId: String?
+    ) async throws -> String {
         let url = baseURL.appendingPathComponent("api/upload/image")
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
         try await applyAuth(to: &urlRequest)
+        if let projectId {
+            urlRequest.setValue(projectId, forHTTPHeaderField: Self.projectHeader)
+        }
 
         let boundary = "ComfySwiftSDK-\(UUID().uuidString)"
         urlRequest.setValue(
@@ -238,18 +264,20 @@ internal actor Transport {
             }
         }
 
+        let projectId = try Self.resolveProjectId(override: request.projectId, fallback: self.projectId)
+
         var workflowJSON = request.workflowJSON
         // Apply blanket `.image` patches BEFORE node-targeted `.namedImage` patches. Both can touch
         // the same LoadImage node; the caller's explicit `nodeId` binding must win, so the targeted
         // pass has to run last (patch order, not input order, decides the final image).
         for input in request.inputs {
             guard case .image(let imageData, let mimeType) = input else { continue }
-            let uploadedName = try await uploadImage(imageData, mimeType: mimeType)
+            let uploadedName = try await uploadImage(imageData, mimeType: mimeType, projectId: projectId)
             workflowJSON = Self.patchLoadImageNodes(workflowJSON, uploadedFilename: uploadedName)
         }
         for input in request.inputs {
             guard case .namedImage(let imageData, let mimeType, let nodeId) = input else { continue }
-            let uploadedName = try await uploadImage(imageData, mimeType: mimeType)
+            let uploadedName = try await uploadImage(imageData, mimeType: mimeType, projectId: projectId)
             workflowJSON = try Self.patchLoadImageNode(
                 workflowJSON,
                 nodeId: nodeId,
@@ -258,19 +286,59 @@ internal actor Transport {
         }
         let patchedJSON = workflowJSON
         return try await withAuthRetry {
-            try await performSubmitPrompt(workflowJSON: patchedJSON, extraData: request.extraData)
+            try await performSubmitPrompt(
+                workflowJSON: patchedJSON,
+                extraData: request.extraData,
+                projectId: projectId
+            )
+        }
+    }
+
+    /// The project a run acts in: the per-run value when set, else the client default. An empty
+    /// string counts as unset. Anything outside printable ASCII, or over 128 bytes, is refused
+    /// before it reaches a header line.
+    static func resolveProjectId(override: String?, fallback: String?) throws -> String? {
+        guard let id = [override, fallback].compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
+            return nil
+        }
+        guard id.utf8.count <= 128,
+              id.unicodeScalars.allSatisfy({ (0x21...0x7E).contains($0.value) }) else {
+            throw ComfyError.serverRejected(reason: .other("project_id_invalid"))
+        }
+        return id
+    }
+
+    /// Maps Comfy Cloud's refusal of a named project (`{"code": ..., "message": ...}`) to a
+    /// stable `.other` identifier. `nil` leaves the response to the ordinary status mapping.
+    static func projectRefusal(_ data: Data, status: Int) -> ServerRejectionReason? {
+        guard status == 400 || status == 403 || status == 404,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = json["code"] as? String else {
+            return nil
+        }
+        switch (status, code) {
+        case (400, "project_id_invalid"): return .other("project_id_invalid")
+        case (404, "not_found"): return .other("project_not_found")
+        case (403, "permission_denied"): return .other("project_access_denied")
+        case (403, "projects_not_available"): return .other("projects_not_available")
+        case (403, "project_frozen"): return .other("project_frozen")
+        default: return nil
         }
     }
 
     private func performSubmitPrompt(
         workflowJSON: [String: Any],
-        extraData: [String: Any]?
+        extraData: [String: Any]?,
+        projectId: String?
     ) async throws -> JobHandle {
         let url = baseURL.appendingPathComponent("api/prompt")
         var urlRequest = URLRequest(url: url)
         urlRequest.httpMethod = "POST"
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let bearerToken = try await applyAuth(to: &urlRequest)
+        if let projectId {
+            urlRequest.setValue(projectId, forHTTPHeaderField: Self.projectHeader)
+        }
 
         var body: [String: Any] = ["prompt": workflowJSON]
         var mergedExtraData = extraData ?? [:]
