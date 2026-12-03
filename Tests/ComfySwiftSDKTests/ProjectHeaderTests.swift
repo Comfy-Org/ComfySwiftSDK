@@ -48,6 +48,19 @@ struct ProjectHeaderTests {
         )
     }
 
+    /// A refreshable OAuth credential whose refreshes are recorded in `refreshes`.
+    private func refreshableCredential(_ refreshes: RequestBox) -> ComfyCredential {
+        .oauthRefreshable(
+            tokenProvider: { "token" },
+            refreshProvider: {
+                refreshes.record(URLRequest(url: URL(string: "https://refresh.test")!))
+                return "refresh"
+            },
+            tokenStore: { _ in },
+            expiryProvider: { Date().addingTimeInterval(3600) }
+        )
+    }
+
     private func runWithImage(projectId: String? = nil) -> WorkflowRequest {
         WorkflowRequest(
             workflowJSON: ["1": ["class_type": "LoadImage", "inputs": ["image": ""]]],
@@ -174,8 +187,9 @@ struct ProjectHeaderTests {
                 transport: transport
             )
         )
-        _ = try? await models.run("bfl/flux-2-pro", input: ["prompt": "a cat"])
+        let result = try await models.run("bfl/flux-2-pro", input: ["prompt": "a cat"])
 
+        #expect(result.output["images"].arrayValue?.isEmpty == true)
         #expect(box.all.count == 1)
         #expect(box.all.first?.url?.host == "api.comfy.org")
         #expect(Self.headers(box.all) == [nil])
@@ -202,15 +216,7 @@ struct ProjectHeaderTests {
 
         // A refreshable OAuth credential: a 403 read as `.authInvalid` would refresh and re-send.
         let refreshes = RequestBox()
-        let credential = ComfyCredential.oauthRefreshable(
-            tokenProvider: { "token" },
-            refreshProvider: {
-                refreshes.record(URLRequest(url: URL(string: "https://refresh.test")!))
-                return "refresh"
-            },
-            tokenStore: { _ in },
-            expiryProvider: { Date().addingTimeInterval(3600) }
-        )
+        let credential = refreshableCredential(refreshes)
         let request = WorkflowRequest(workflowJSON: ["1": [:]], projectId: "p-x")
         do {
             _ = try await makeTransport(projectId: nil, credential: credential).submitJob(request)
@@ -242,14 +248,20 @@ struct ProjectHeaderTests {
         }
     }
 
-    @Test("a project id that cannot be a header value is refused before any request")
-    func unsafeProjectIdRefusedLocally() async {
+    @Test(
+        "a project id that cannot be a header value is refused before any request",
+        arguments: [
+            "p-1\r\nX: 1", "p-1\n", "p-1\u{2028}x", "p-1\u{2029}x", "p-1\u{85}x",
+            "p-1\u{7F}", "p 1", "p-é", "p-1\0", String(repeating: "a", count: 129),
+        ]
+    )
+    func unsafeProjectIdRefusedLocally(projectId: String) async {
         let box = RequestBox()
         installSuccess(box)
         defer { TestURLProtocol.uninstall() }
 
         do {
-            _ = try await makeTransport(projectId: "p-1\r\nX-Other: 1").submitJob(runWithImage())
+            _ = try await makeTransport(projectId: projectId).submitJob(runWithImage())
             Issue.record("expected project_id_invalid")
         } catch let ComfyError.serverRejected(reason: .other(identifier)) {
             #expect(identifier == "project_id_invalid")
@@ -257,5 +269,90 @@ struct ProjectHeaderTests {
             Issue.record("unexpected error: \(error)")
         }
         #expect(box.all.isEmpty)
+    }
+
+    @Test("a 128-byte project id is accepted")
+    func maxLengthProjectIdAccepted() async throws {
+        let box = RequestBox()
+        installSuccess(box)
+        defer { TestURLProtocol.uninstall() }
+
+        let id = String(repeating: "a", count: 128)
+        _ = try await makeTransport(projectId: id).submitJob(runWithImage())
+        #expect(Self.headers(box.all) == [id, id])
+    }
+
+    @Test(
+        "with a project header, an unrecognised 401/403 still refreshes once and re-sends",
+        arguments: [
+            (403, #"{"code": "some_other_code", "message": "no"}"#),
+            (403, "<html>Forbidden</html>"),
+            (401, #"{"code": "not_found", "message": "no"}"#),
+        ]
+    )
+    func unrecognisedAuthFailureKeepsRefreshRetry(status: Int, body: String) async {
+        let box = RequestBox()
+        TestURLProtocol.install { request in
+            if request.url?.path == "/oauth/token" {
+                let tokens = #"{"access_token":"new","refresh_token":"new-refresh","expires_in":900}"#
+                return (Self.response(request), tokens.data(using: .utf8)!)
+            }
+            box.record(request)
+            return (Self.response(request, status), body.data(using: .utf8)!)
+        }
+        defer { TestURLProtocol.uninstall() }
+
+        let refreshes = RequestBox()
+        let request = WorkflowRequest(workflowJSON: ["1": [:]], projectId: "p-x")
+        do {
+            _ = try await makeTransport(projectId: nil, credential: refreshableCredential(refreshes))
+                .submitJob(request)
+            Issue.record("expected authExpired")
+        } catch ComfyError.authExpired {
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+        #expect(refreshes.all.count == 1)
+        #expect(box.all.count == 2)
+        #expect(Self.headers(box.all) == ["p-x", "p-x"])
+    }
+
+    @Test("a refused project on the upload request maps before the submit is sent")
+    func refusalOnUpload() async {
+        let box = RequestBox()
+        TestURLProtocol.install { request in
+            box.record(request)
+            let body = #"{"code": "not_found", "message": "Not found"}"#
+            return (Self.response(request, 404), body.data(using: .utf8)!)
+        }
+        defer { TestURLProtocol.uninstall() }
+
+        do {
+            _ = try await makeTransport(projectId: "p-x").submitJob(runWithImage())
+            Issue.record("expected project_not_found")
+        } catch let ComfyError.serverRejected(reason: .other(identifier)) {
+            #expect(identifier == "project_not_found")
+        } catch {
+            Issue.record("unexpected error: \(error)")
+        }
+        #expect(box.all.map { $0.url?.path } == ["/api/upload/image"])
+    }
+
+    @Test("a real ComfyCloudClient sends its default project on submit")
+    func publicClientSendsHeader() async throws {
+        let box = RequestBox()
+        installSuccess(box)
+        defer { TestURLProtocol.uninstall() }
+
+        let client = ComfyCloudClient(
+            credential: .apiKey("test-key"),
+            projectId: "p-default",
+            session: TestURLProtocol.makeStubSession()
+        )
+        let handle = try await client.submit(WorkflowRequest(workflowJSON: ["1": [:]]))
+
+        #expect(handle.id == "job-1")
+        #expect(box.all.map { $0.url?.absoluteString } == ["https://cloud.comfy.org/api/prompt"])
+        #expect(Self.headers(box.all) == ["p-default"])
     }
 }

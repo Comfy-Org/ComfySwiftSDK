@@ -62,14 +62,30 @@ public final class ComfyCloudClient: Sendable {
     ///     on a run's submit and image uploads. ``WorkflowRequest/projectId`` overrides it per run.
     ///     `nil` (the default) acts in the workspace's default project. Never sent to the Router
     ///     surface.
-    public init(
+    public convenience init(
         credential: ComfyCredential,
         config: OAuthClientConfig = .comfyIOS,
         routerBaseURL: URL = RouterModels.defaultBaseURL,
         projectId: String? = nil
     ) {
+        self.init(
+            credential: credential,
+            config: config,
+            routerBaseURL: routerBaseURL,
+            projectId: projectId,
+            session: URLSession(configuration: ComfySDKInfo.sessionConfiguration())
+        )
+    }
+
+    /// Test seam: the public initializer with an injected session.
+    init(
+        credential: ComfyCredential,
+        config: OAuthClientConfig = .comfyIOS,
+        routerBaseURL: URL = RouterModels.defaultBaseURL,
+        projectId: String?,
+        session: URLSession
+    ) {
         self.credential = credential
-        let session = URLSession(configuration: ComfySDKInfo.sessionConfiguration())
         let transport = Transport(
             session: session,
             baseURL: Self.baseURL,

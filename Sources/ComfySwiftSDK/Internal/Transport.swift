@@ -295,13 +295,14 @@ internal actor Transport {
     }
 
     /// The project a run acts in: the per-run value when set, else the client default. An empty
-    /// string counts as unset. Anything outside printable ASCII is refused before it reaches a
-    /// header line.
+    /// string counts as unset. Anything outside printable ASCII, or over 128 bytes, is refused
+    /// before it reaches a header line.
     static func resolveProjectId(override: String?, fallback: String?) throws -> String? {
         guard let id = [override, fallback].compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
             return nil
         }
-        guard id.unicodeScalars.allSatisfy({ (0x21...0x7E).contains($0.value) }) else {
+        guard id.utf8.count <= 128,
+              id.unicodeScalars.allSatisfy({ (0x21...0x7E).contains($0.value) }) else {
             throw ComfyError.serverRejected(reason: .other("project_id_invalid"))
         }
         return id
