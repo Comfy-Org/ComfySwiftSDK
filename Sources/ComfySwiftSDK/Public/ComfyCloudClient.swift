@@ -58,10 +58,15 @@ public final class ComfyCloudClient: Sendable {
     ///     credential onto a request sent here, so the override must be an `https` URL with a
     ///     host and no query or fragment; anything else is refused when the first run composes
     ///     its route, rather than silently posting the credential elsewhere.
+    ///   - projectId: The Comfy Cloud project runs act in by default, sent as `X-Comfy-Project-ID`
+    ///     on a run's submit and image uploads. ``WorkflowRequest/projectId`` overrides it per run.
+    ///     `nil` (the default) acts in the workspace's default project. Never sent to the Router
+    ///     surface.
     public init(
         credential: ComfyCredential,
         config: OAuthClientConfig = .comfyIOS,
-        routerBaseURL: URL = RouterModels.defaultBaseURL
+        routerBaseURL: URL = RouterModels.defaultBaseURL,
+        projectId: String? = nil
     ) {
         self.credential = credential
         let session = URLSession(configuration: ComfySDKInfo.sessionConfiguration())
@@ -69,7 +74,8 @@ public final class ComfyCloudClient: Sendable {
             session: session,
             baseURL: Self.baseURL,
             credential: credential,
-            oauthConfig: config
+            oauthConfig: config,
+            projectId: projectId
         )
         self.transport = transport
         self.webSocketSession = WebSocketSession(
@@ -95,9 +101,11 @@ public final class ComfyCloudClient: Sendable {
     ///
     /// Equivalent to ``init(credential:)`` with ``ComfyCredential/apiKey(_:)``.
     ///
-    /// - Parameter apiKey: The Comfy Cloud API key. Held privately; never logged or exposed.
-    public convenience init(apiKey: String) {
-        self.init(credential: .apiKey(apiKey))
+    /// - Parameters:
+    ///   - apiKey: The Comfy Cloud API key. Held privately; never logged or exposed.
+    ///   - projectId: The default project for runs. See ``init(credential:config:routerBaseURL:projectId:)``.
+    public convenience init(apiKey: String, projectId: String? = nil) {
+        self.init(credential: .apiKey(apiKey), projectId: projectId)
     }
 
     /// Submits a workflow to Comfy Cloud and returns a handle for streaming its lifecycle.
@@ -111,7 +119,9 @@ public final class ComfyCloudClient: Sendable {
     /// - Returns: A ``JobHandle`` identifying the queued job.
     /// - Throws: ``ComfyError`` — `.authInvalid` if the credential is rejected,
     ///   `.offline` / `.timeout` / `.network` on transport failure, or `.serverRejected`
-    ///   if Comfy Cloud refuses the workflow.
+    ///   if Comfy Cloud refuses the workflow. A refused project is `.serverRejected` with
+    ///   `.other("project_not_found")`, `"project_access_denied"`, `"projects_not_available"`,
+    ///   `"project_frozen"` or `"project_id_invalid"`.
     public func submit(_ request: WorkflowRequest) async throws -> JobHandle {
         try await transport.submitJob(request)
     }
